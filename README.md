@@ -16,6 +16,10 @@
 
 갤럭시에는 APK를 설치하고 맥북에서는 ZIP을 풀어 `watchos/WatchRelay.xcodeproj`를 엽니다. Xcode에서 본인의 Team과 실제 워치를 선택해 실행하세요. 아이폰과 워치의 페어링을 유지한 채 워치 앱에 갤럭시의 연결 코드를 입력합니다. 전체 순서는 ZIP에 들어 있는 [한국어 설치 안내](INSTALL-KO.html)를 브라우저에서 열어 확인하세요.
 
+## 워치 앱 자동 서명 갱신
+
+기존 워치 앱 1.1과 무료 Personal Team을 사용하는 경우 맥에서 [자동 갱신 도구와 설정 안내](https://github.com/luck-clover-WB/zavis-relay/blob/main/macos/README.md)를 열어 한 번 설정할 수 있습니다. 만료 24시간 전부터 서명과 재설치를 시도합니다. 맥에서 Xcode가 워치에 접근할 수 있어야 하며, Apple 계정 재인증 등은 직접 확인해야 합니다. 맥 도구는 별도 사전 릴리스로 제공합니다.
+
 ## 이후 워치 앱 업데이트
 
 워치 앱이 변경된 릴리스에서만 새 프로젝트가 필요합니다. 맥에서 최신 ZIP을 받거나, 아래 명령을 프로젝트 루트에서 실행하세요. Python 3이 필요합니다.
@@ -24,7 +28,7 @@
 python3 watchos/Update-Watch.command
 ```
 
-이 도구는 공개 ZIP을 검증하고 다운로드 폴더에 새 워치 프로젝트를 만들어 Xcode로 엽니다. 같은 폴더에 기존 프로젝트가 있으면 단일 Team과 Bundle Identifier를 새 프로젝트로 복사합니다. 원본은 유지합니다. 두 값이 기존 설치와 같은지 확인하고 본인의 Apple Watch를 선택해 **⌘R**로 설치합니다. 무료 Personal Team 서명 갱신에는 기존 프로젝트로 다시 실행하면 됩니다.
+이 도구는 공개 ZIP을 검증하고 다운로드 폴더에 새 워치 프로젝트를 만들어 Xcode로 엽니다. 같은 폴더에 기존 프로젝트가 있으면 단일 Team과 Bundle Identifier를 새 프로젝트로 복사합니다. 원본은 유지합니다. 두 값이 기존 설치와 같은지 확인하고 본인의 Apple Watch를 선택해 **⌘R**로 설치합니다. 수동으로 무료 Personal Team 서명을 갱신할 때는 기존 프로젝트로 다시 실행하면 됩니다.
 
 [변경 및 라이선스 안내](NOTICE.md) · [AGPL-3.0](LICENSE)
 

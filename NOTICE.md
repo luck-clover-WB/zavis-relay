@@ -1,5 +1,7 @@
 # ZAVIS Relay 1.2.0 · 2026-12-29
 
+2026-12-29 · 맥용 ZAVIS Watch Renew 1.0.0을 추가했습니다. 기존 워치 앱 1.1을 로컬 Xcode에서 서명하여 지정된 워치에 다시 설치합니다. 갱신 도구와 빌드에 쓰는 워치 소스는 도구의 Python ZIP 파일과 [공개 저장소](https://github.com/luck-clover-WB/zavis-relay/tree/watch-renew-v1.0.0)에 포함돼 있습니다.
+
 Copyright (C) 2026 [MC Naveen](https://github.com/mcnaveen) for [WatchRelay](https://github.com/mcnaveen/watchrelay/tree/a995e8780cf276f9d643513a31fa456d66b0ad4b).
 This is an independently modified version of WatchRelay. This work is licensed under the [GNU Affero General Public License v3.0](LICENSE) and comes without warranty. The corresponding source for the modified Android app and watchOS app is provided in the accompanying ZAVIS-Relay-1.2.0.zip.
 
