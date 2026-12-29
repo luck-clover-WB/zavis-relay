@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ZAVIS Relay · 2026-12-29 · AGPL-3.0 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="release" path="verified-relay-updates/" />
+</paths>

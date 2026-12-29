@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ZAVIS Relay · 2026-12-29 · modified from WatchRelay · AGPL-3.0 -->
+<resources>
+    <string name="app_name">ZAVIS Relay</string>
+    <string name="widget_description">워치 연결 상태를 확인하고 켜거나 끕니다.</string>
+</resources>
