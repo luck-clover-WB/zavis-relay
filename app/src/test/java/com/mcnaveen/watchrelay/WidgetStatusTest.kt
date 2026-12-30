@@ -2,6 +2,7 @@
 package com.mcnaveen.watchrelay
 
 import com.mcnaveen.watchrelay.data.BridgeState
+import com.mcnaveen.watchrelay.data.LinkIssue
 import com.mcnaveen.watchrelay.widget.widgetStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +25,16 @@ class WidgetStatusTest {
         val status = widgetStatus(enabled = false, hasPermission = true, bridge = connected)
         assertEquals("연결 꺼짐", status.title)
         assertFalse(status.on || status.connected)
+    }
+
+    @Test
+    fun recoveryOverridesAnOldConnectedFlag() {
+        for (problem in LinkIssue.entries) {
+            val state = widgetStatus(true, true, connected.copy(issue = problem))
+            assertEquals(problem.title, state.title)
+            assertTrue(state.on)
+            assertFalse(state.connected)
+        }
     }
 
     @Test

@@ -38,6 +38,7 @@ import com.mcnaveen.watchrelay.update.UpdateStatus
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mcnaveen.watchrelay.data.AppSettings
 import com.mcnaveen.watchrelay.data.BridgeState
+import com.mcnaveen.watchrelay.data.LinkIssue
 import com.mcnaveen.watchrelay.data.LogEntry
 import com.mcnaveen.watchrelay.data.RelayMessage
 import com.mcnaveen.watchrelay.delivery.Pairing
@@ -90,7 +91,12 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val updateState by container.updates.status.collectAsStateWithLifecycle()
-    val connected = settings.bridgeEnabled && hasBluetoothPermission && bridgeState.watchConnected
+    val issue = bridgeState.issue
+    val connected = settings.bridgeEnabled && hasBluetoothPermission && bridgeState.watchConnected && issue == null
+    val reconnect: () -> Unit = {
+        if (bridgeState.running) container.bridgeManager.reconnect() else onToggleBridge(true)
+    }
+    val holding = if (bridgeState.heldAlerts > 0) " 알림 ${bridgeState.heldAlerts}건을 최대 15초간 보관합니다." else ""
 
     val status = when {
         !settings.bridgeEnabled -> Status("연결 꺼짐", "오른쪽 스위치를 켜서 연결을 시작하세요.")
@@ -102,9 +108,17 @@ fun HomeScreen(
         )
         bridgeState.running && !bridgeState.bluetoothEnabled ->
             Status("블루투스 꺼짐", actionLabel = "블루투스 켜기", onAction = onTurnOnBluetooth)
-        connected -> Status("워치 연결됨", bridgeState.watchName ?: "Apple Watch")
-        bridgeState.error != null -> Status("연결 확인 필요", bridgeState.error)
-        else -> Status("워치 찾는 중", "워치에서 ZAVIS Relay를 열고 연결 코드를 입력하세요.")
+        connected -> {
+            val confirmed = bridgeState.lastReceiptAt?.let { "마지막 수신 확인 ${formatTime(it)}" } ?: "수신 확인 전"
+            Status("워치 연결됨", "${bridgeState.watchName ?: "Apple Watch"} · $confirmed")
+        }
+        bridgeState.error != null -> Status("연결 확인 필요", bridgeState.error, "다시 연결", reconnect)
+        issue != null -> Status(
+            issue.title, issue.detail + holding,
+            if (issue == LinkIssue.LOST || issue == LinkIssue.SILENT) "다시 연결" else null, reconnect,
+        )
+        else -> Status("워치 찾는 중", "워치에서 ZAVIS Relay를 열어 주세요." + holding,
+            if (bridgeState.running) "다시 연결" else null, reconnect)
     }
 
     LazyColumn(
@@ -119,7 +133,7 @@ fun HomeScreen(
                 modifier = Modifier.padding(start = Gutter, end = Gutter, top = 32.dp, bottom = 28.dp),
             )
         }
-        item { StatusBlock(status, settings.bridgeEnabled, onToggleBridge) }
+        item { StatusBlock(status, settings.bridgeEnabled, onToggleBridge, if (connected) reconnect else null) }
 
         val available = when (val state = updateState) {
             is UpdateStatus.New -> state.release
@@ -177,7 +191,12 @@ fun HomeScreen(
 }
 
 @Composable
-private fun StatusBlock(status: Status, bridgeEnabled: Boolean, onToggleBridge: (Boolean) -> Unit) {
+private fun StatusBlock(
+    status: Status,
+    bridgeEnabled: Boolean,
+    onToggleBridge: (Boolean) -> Unit,
+    reconnect: (() -> Unit)?,
+) {
     Column(modifier = Modifier.padding(horizontal = Gutter)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -194,7 +213,12 @@ private fun StatusBlock(status: Status, bridgeEnabled: Boolean, onToggleBridge: 
                 modifier = Modifier.semantics { contentDescription = "워치 연결 켜기 또는 끄기" },
             )
         }
-        status.detail?.let { Note(it, modifier = Modifier.padding(top = 2.dp)) }
+        status.detail?.let { detail ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Note(detail, modifier = Modifier.weight(1f).padding(top = 2.dp))
+                if (reconnect != null) TextAction("재연결", reconnect, modifier = Modifier.alignTextEnd())
+            }
+        }
         status.actionLabel?.let {
             Spacer(Modifier.height(16.dp))
             PrimaryButton(text = it, onClick = status.onAction)

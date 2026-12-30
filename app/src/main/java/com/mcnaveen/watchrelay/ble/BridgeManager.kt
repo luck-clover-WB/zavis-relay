@@ -1,4 +1,4 @@
-// ZAVIS Relay · 2026-12-29 · modified from WatchRelay · AGPL-3.0
+// ZAVIS Relay · 2026-12-30 · modified from WatchRelay · AGPL-3.0
 package com.mcnaveen.watchrelay.ble
 
 import android.Manifest
@@ -30,6 +30,7 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.mcnaveen.watchrelay.data.AppSettings
 import com.mcnaveen.watchrelay.data.BridgeStateRepository
+import com.mcnaveen.watchrelay.data.LinkIssue
 import com.mcnaveen.watchrelay.data.LogEntry
 import com.mcnaveen.watchrelay.data.LogRepository
 import com.mcnaveen.watchrelay.data.RelayMessage
@@ -70,6 +71,11 @@ class BridgeManager(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var txCharacteristic: BluetoothGattCharacteristic? = null
     private var receiverRegistered = false
+    private var serverGeneration = 0L
+    private var advertiseCallback: AdvertiseCallback? = null
+    private var recovery: LinkIssue? = null
+    private val recoveryGate = RecoveryGate()
+    private var recovering = false
 
     @Volatile
     private var running = false
@@ -94,18 +100,17 @@ class BridgeManager(
         var mtu: Int = DEFAULT_MTU,
         var subscribed: Boolean = false,
         var session: RelaySession? = null,
+        var proof: Long = 0,
+        var problem: LinkIssue? = null,
         val queue: ArrayDeque<QueuedMessage> = ArrayDeque(),
         val writeReassembler: Wire.Reassembler = Wire.Reassembler(),
         var awaitingConfirm: Boolean = false,
         var generation: Int = 0,
         var timeout: Runnable? = null,
-        /** Elapsed-realtime deadline while an unconfirmed indication is outstanding; 0 = responsive. */
-        var stalledUntil: Long = 0L,
-        /** A multi-frame alert was abandoned, so the watch may hold part of it. */
-        var partialOnWatch: Boolean = false,
+        // A late indication callback carries no message ID. Never reuse a timed-out channel.
+        var stalled: Boolean = false,
     ) {
         val authorized: Boolean get() = subscribed && session?.authenticated == true
-        val stalled: Boolean get() = SystemClock.elapsedRealtime() < stalledUntil
         val maxChunkSize: Int get() = (mtu - 3).coerceIn(20, 512)
     }
 
@@ -115,7 +120,12 @@ class BridgeManager(
         var index: Int = 0,
     )
 
-    private class DeliveryRecord(val message: RelayMessage)
+    private class DeliveryRecord(val message: RelayMessage, settings: AppSettings) {
+        val policy = DeliveryPolicy(message, settings, SystemClock.elapsedRealtime())
+        var timer: Runnable? = null
+        var sentCompletely = false
+        var graceGiven = false
+    }
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -145,17 +155,17 @@ class BridgeManager(
         }
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
+    private inner class Advertising(private val epoch: Long) : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             mainHandler.post {
-                if (!running) return@post
+                if (!running || epoch != serverGeneration) return@post
                 stateRepository.update { it.copy(advertising = true, error = null) }
             }
         }
 
         override fun onStartFailure(errorCode: Int) {
             mainHandler.post {
-                if (!running) return@post
+                if (!running || epoch != serverGeneration) return@post
                 val message = when (errorCode) {
                     ADVERTISE_FAILED_DATA_TOO_LARGE -> "블루투스 연결 정보를 줄여야 합니다."
                     ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "다른 블루투스 연결을 종료한 후 다시 시도하세요."
@@ -240,8 +250,8 @@ class BridgeManager(
 
     // ---------------------------------------------------------------- GATT setup
 
-    private fun openGatt() {
-        cleanupGatt()
+    private fun openGatt(afterReset: Boolean = false) {
+        if (!afterReset) cleanupGatt()
         val adapter = adapter ?: return
         if (!adapter.isEnabled) return
         if (!hasBluetoothPermissions()) {
@@ -249,7 +259,7 @@ class BridgeManager(
             return
         }
         try {
-            val server = bluetoothManager?.openGattServer(context, serverCallback)
+            val server = bluetoothManager?.openGattServer(context, ServerEvents(serverGeneration))
             if (server == null) {
                 stateRepository.update { it.copy(error = "블루투스 GATT 서버를 열 수 없습니다.") }
                 return
@@ -313,7 +323,9 @@ class BridgeManager(
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
         try {
-            adv.startAdvertising(settings, data, advertiseCallback)
+            val callback = Advertising(serverGeneration)
+            advertiseCallback = callback
+            adv.startAdvertising(settings, data, callback)
         } catch (e: SecurityException) {
             stateRepository.update { it.copy(advertising = false, error = "근처 기기 권한을 확인하세요.") }
         } catch (e: Exception) {
@@ -321,14 +333,18 @@ class BridgeManager(
         }
     }
 
-    private fun cleanupGatt(keepError: Boolean = false) {
+    private fun cleanupGatt(keepError: Boolean = false, preserveUnsent: Boolean = false) {
+        ++serverGeneration
+        recovering = preserveUnsent
+        recovery = if (preserveUnsent) LinkIssue.RECOVERING else null
         try {
-            advertiser?.stopAdvertising(advertiseCallback)
+            advertiseCallback?.let { advertiser?.stopAdvertising(it) }
         } catch (_: SecurityException) {
             stateRepository.update { it.copy(error = "근처 기기 권한을 확인하세요.") }
         } catch (_: Exception) {
         }
         advertiser = null
+        advertiseCallback = null
         // A key change must close the old subscription even if the radio stays on.
         links.values.forEach { link ->
             try {
@@ -358,11 +374,16 @@ class BridgeManager(
             link.queue.clear()
         }
         links.clear()
-        waiting.values.toList().forEach { finish(it, "연결 해제", allowBackup = false) }
-        if (!keepError) {
-            stateRepository.update {
-                it.copy(advertising = false, watchConnected = false, watchName = null, error = null)
+        val settings = settingsRepository.settings.value
+        waiting.values.toList().forEach { record ->
+            if (!preserveUnsent || !record.policy.hold(settings, SystemClock.elapsedRealtime())) {
+                finish(record, "연결 해제", allowBackup = preserveUnsent)
             }
+        }
+        stateRepository.update {
+            it.copy(advertising = false, watchConnected = false, watchName = null,
+                error = if (keepError) it.error else null, issue = recovery,
+                heldAlerts = heldCount(), lastReceiptAt = if (preserveUnsent) it.lastReceiptAt else null)
         }
     }
 
@@ -391,10 +412,10 @@ class BridgeManager(
 
     // ---------------------------------------------------------------- GATT callbacks
 
-    private val serverCallback = object : BluetoothGattServerCallback() {
+    private inner class ServerEvents(private val epoch: Long) : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             mainHandler.post {
-                if (!running) return@post
+                if (!running || epoch != serverGeneration) return@post
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     startAdvertising()
                 } else {
@@ -405,7 +426,7 @@ class BridgeManager(
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             mainHandler.post {
-                if (!running) return@post
+                if (!running || epoch != serverGeneration) return@post
                 val key = deviceKey(device)
                 when (newState) {
                     BluetoothGatt.STATE_CONNECTED -> {
@@ -416,9 +437,10 @@ class BridgeManager(
                     }
                     BluetoothGatt.STATE_DISCONNECTED -> {
                         links.remove(key)?.let { link ->
+                            if (link.authorized) recovery = LinkIssue.LOST
                             cancelTimeout(link)
                             link.awaitingConfirm = false
-                            link.queue.clear()
+                            abandonQueue(link, "전송 중 연결 끊김")
                         }
                         updateConnectionState()
                     }
@@ -428,6 +450,7 @@ class BridgeManager(
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 links[deviceKey(device)]?.mtu = mtu
             }
         }
@@ -442,6 +465,7 @@ class BridgeManager(
             value: ByteArray?,
         ) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 if (descriptor.uuid == CCCD_UUID) {
                     val enable = value != null &&
                         (value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) ||
@@ -451,12 +475,17 @@ class BridgeManager(
                     }
                     val changed = enable != link.subscribed
                     if (changed) {
+                        if (link.authorized) recovery = LinkIssue.LOST
+                        cancelTimeout(link)
+                        link.awaitingConfirm = false
                         link.writeReassembler.reset()
-                        link.queue.clear()
+                        abandonQueue(link, "전송 중 연결 끊김")
                         link.session = if (enable) RelaySession() else null
+                        link.problem = null
+                        link.stalled = false
+                        link.proof++
                     }
                     link.subscribed = enable
-                    link.stalledUntil = 0L
                     if (responseNeeded) {
                         safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset)
                     }
@@ -479,6 +508,7 @@ class BridgeManager(
             descriptor: BluetoothGattDescriptor,
         ) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 val enabled = links[deviceKey(device)]?.subscribed == true
                 val value = if (enabled) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
                 safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
@@ -492,6 +522,7 @@ class BridgeManager(
             characteristic: BluetoothGattCharacteristic,
         ) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 if (characteristic.uuid == TX_UUID) {
                     safeSendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, ByteArray(0))
                 } else {
@@ -510,6 +541,7 @@ class BridgeManager(
             value: ByteArray?,
         ) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 if (characteristic.uuid != RX_UUID) {
                     if (responseNeeded) {
                         safeSendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset)
@@ -540,22 +572,21 @@ class BridgeManager(
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             mainHandler.post {
+                if (!running || epoch != serverGeneration) return@post
                 val link = links[deviceKey(device)] ?: return@post
-                if (!link.awaitingConfirm) {
-                    // Late answer to an indication that already timed out: the watch is awake again.
-                    link.stalledUntil = 0L
-                    return@post
-                }
+                if (!link.awaitingConfirm || link.stalled) return@post
                 cancelTimeout(link)
                 link.awaitingConfirm = false
                 val current = link.queue.firstOrNull() ?: return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    abandonQueue(link, "워치 전송 실패 ($status)")
+                    failedTransport(link, "워치 전송 실패 ($status)")
                     return@post
                 }
                 if (current.index >= current.frames.lastIndex) {
                     link.queue.removeFirst()
+                    current.record?.let { sentToBluetooth(it) }
                     pump(link)
+                    if (link.queue.isEmpty() && link.authorized && link.problem == null) resumeHeld()
                 } else {
                     current.index++
                     pump(link)
@@ -565,9 +596,21 @@ class BridgeManager(
     }
 
     private fun pump(link: DeviceLink) {
-        if (!link.subscribed || link.awaitingConfirm) return
-        while (link.queue.firstOrNull()?.let { it.index == 0 && it.record != null &&
-                waiting[it.record.message.id] !== it.record } == true) link.queue.removeFirst()
+        if (!link.subscribed || link.awaitingConfirm || link.stalled) return
+        while (link.queue.isNotEmpty()) {
+            val next = link.queue.first()
+            val record = next.record ?: break
+            if (waiting[record.message.id] === record) {
+                if (record.policy.allowed(settingsRepository.settings.value, SystemClock.elapsedRealtime())) break
+                finish(record, "전송 기한 만료 또는 설정 변경", allowBackup = false)
+            }
+            link.queue.removeFirst()
+            if (next.index != 0) {
+                // Drop an expired or disallowed remainder without corrupting the next message.
+                link.queue.addFirst(QueuedMessage(null, listOf(Wire.flushFrame())))
+                break
+            }
+        }
         val current = link.queue.firstOrNull() ?: return
         val tx = txCharacteristic ?: return
         val server = gattServer ?: return
@@ -592,29 +635,39 @@ class BridgeManager(
         }
         if (!sent) {
             link.awaitingConfirm = false
-            abandonQueue(link, "블루투스 전송 실패 · 워치와의 거리를 확인하세요.")
+            failedTransport(link, "블루투스 전송 실패 · 워치와의 거리를 확인하세요.")
             return
+        }
+        if (current.index == 0) {
+            link.session?.let { current.record?.policy?.sent(it, link.proof) }
         }
         val timeout = Runnable {
             if (link.awaitingConfirm && link.generation == gen) {
                 link.awaitingConfirm = false
-                // Until the watch answers or drops, new alerts skip this link. Sending now would
-                // also let the late answer be mistaken for the next alert's confirmation.
-                link.stalledUntil = SystemClock.elapsedRealtime() + STALL_MS
-                abandonQueue(link, "워치 응답 시간이 초과됐습니다.")
+                failedTransport(link, "블루투스 전송 시간 초과")
             }
         }
         link.timeout = timeout
         mainHandler.postDelayed(timeout, INDICATION_TIMEOUT_MS)
     }
 
-    /** Gives up on everything queued for [link] and moves it to the fallback route. */
+    private fun failedTransport(link: DeviceLink, reason: String) {
+        // A failed indication may leave an incomplete frame on the watch. Don't send behind it.
+        link.stalled = true
+        abandonQueue(link, reason)
+        if (link.authorized) markSilent(link)
+    }
+
+    /** Only unsent, non-call notifications may be resumed in another session. */
     private fun abandonQueue(link: DeviceLink, reason: String) {
-        if (link.queue.firstOrNull()?.let { it.frames.size > 1 } == true) link.partialOnWatch = true
         val records = link.queue.mapNotNull { it.record }
         link.queue.clear()
         records.forEach { record ->
-            if (links.values.none { other -> other.queue.any { it.record === record } }) finish(record, reason)
+            if (waiting[record.message.id] === record &&
+                links.values.none { other -> other.queue.any { it.record === record } } &&
+                !record.policy.hold(settingsRepository.settings.value, SystemClock.elapsedRealtime())) {
+                finish(record, reason)
+            }
         }
     }
 
@@ -638,12 +691,73 @@ class BridgeManager(
         }
     }
 
+    private fun heldCount() = waiting.values.count { it.policy.held }
+
     private fun updateConnectionState() {
-        val active = links.values.filter { it.authorized }
-        val primary = active.lastOrNull()
+        val primary = links.values.firstOrNull { it.authorized && !it.stalled && it.problem == null }
+        val issue = if (primary != null) null else
+            links.values.firstNotNullOfOrNull { it.problem } ?: recovery
+        if (primary != null) recovery = null
         stateRepository.update {
-            it.copy(watchConnected = active.isNotEmpty(), watchName = primary?.name)
+            it.copy(watchConnected = primary != null, watchName = primary?.name,
+                issue = issue, heldAlerts = heldCount())
         }
+    }
+
+    private fun watchResponded(link: DeviceLink) {
+        if (link.stalled) return
+        link.proof++
+        link.problem = null
+        recovering = false
+        recovery = null
+        updateConnectionState()
+    }
+
+    /** Keep the key, enabled flag and foreground service. Do not toggle the system Bluetooth radio. */
+    fun reconnect() {
+        mainHandler.post { resetLink(manual = true) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun resetLink(manual: Boolean) {
+        if (!running || !settingsRepository.settings.value.bridgeEnabled || recovering ||
+            !hasBluetoothPermissions() || adapter?.isEnabled != true) return
+        if (!recoveryGate.allow(SystemClock.elapsedRealtime(), manual)) return
+        cleanupGatt(preserveUnsent = true)
+        val epoch = serverGeneration
+        mainHandler.postDelayed({
+            if (running && epoch == serverGeneration && settingsRepository.settings.value.bridgeEnabled) {
+                openGatt(afterReset = true)
+            }
+        }, 700L)
+        mainHandler.postDelayed({
+            if (epoch == serverGeneration && recovering) {
+                recovering = false
+                recovery = LinkIssue.LOST
+                updateConnectionState()
+            }
+        }, 15_000L)
+    }
+
+    private fun markSilent(link: DeviceLink) {
+        link.problem = LinkIssue.SILENT
+        updateConnectionState()
+        val proof = link.proof
+        val key = deviceKey(link.device)
+        // Don't tear down another session or interrupt a newer transmission for an old timeout.
+        val check = object : Runnable {
+            override fun run() {
+                if (links[key] !== link || link.proof != proof || link.problem != LinkIssue.SILENT ||
+                    links.values.any { it !== link && it.authorized && it.problem == null }) return
+                val delay = recoveryGate.remaining(SystemClock.elapsedRealtime())
+                if (delay > 0 || link.queue.isNotEmpty()) {
+                    mainHandler.postDelayed(this, maxOf(delay, 1_500L))
+                } else {
+                    resetLink(manual = false)
+                }
+            }
+        }
+        mainHandler.postDelayed(check, 1_500L)
     }
 
     @SuppressLint("MissingPermission")
@@ -671,14 +785,12 @@ class BridgeManager(
         data.put("kind", kind).put("session", session.challenge)
         val bytes = Crypto.seal(data.toString().toByteArray(Charsets.UTF_8), key)
         val frames = Wire.frame(bytes, link.maxChunkSize)
-        val prefix = if (link.partialOnWatch) listOf(Wire.flushFrame()) else emptyList()
-        link.partialOnWatch = false
-        link.queue.addLast(QueuedMessage(null, prefix + frames))
+        link.queue.addLast(QueuedMessage(null, frames))
         pump(link)
     }
 
     private fun handleWatchWrite(link: DeviceLink, chunk: ByteArray) {
-        if (!running || !link.subscribed) return
+        if (!running || !link.subscribed || link.stalled) return
         val session = link.session ?: return
         val complete = link.writeReassembler.accept(chunk) ?: return
         val settings = settingsRepository.settings.value
@@ -689,14 +801,29 @@ class BridgeManager(
         val command = session.accept(json) ?: return
         when (command.name) {
             "ready" -> {
-                updateConnectionState()
+                watchResponded(link)
                 control(link, "ready")
+                resumeHeld()
             }
             "ack" -> {
-                val record = waiting.remove(command.reference) ?: return
-                log(record.message, true, "워치 앱 수신 확인")
+                val record = waiting[command.reference]
+                if (record != null && record.policy.accepts(session)) {
+                    waiting.remove(command.reference)
+                    record.timer?.let { mainHandler.removeCallbacks(it) }
+                    stateRepository.update { it.copy(lastReceiptAt = System.currentTimeMillis()) }
+                    val detail = when {
+                        record.policy.retried -> "재시도 후 워치 앱 수신 확인"
+                        record.policy.resumed -> "재연결 후 워치 앱 수신 확인"
+                        else -> "워치 앱 수신 확인"
+                    }
+                    log(record.message, true, detail)
+                }
+                watchResponded(link)
+                resumeHeld()
             }
             else -> {
+                watchResponded(link)
+                resumeHeld()
                 // Music has no network fallback. Never queue a command for a future player.
                 val response = music.handle(command, settings.music)
                 control(link, "music", response)
@@ -704,14 +831,18 @@ class BridgeManager(
         }
     }
 
-    fun send(message: RelayMessage, logFailureOnNoWatch: Boolean = true): SendResult {
-        if (!running || !settingsRepository.settings.value.bridgeEnabled) {
+    fun send(
+        message: RelayMessage,
+        logFailureOnNoWatch: Boolean = true,
+        captured: AppSettings = settingsRepository.settings.value,
+    ): SendResult {
+        if (!running || !captured.bridgeEnabled) {
             if (logFailureOnNoWatch) log(message, false, "먼저 연결을 켜세요.")
             return SendResult(false, "연결 꺼짐")
         }
+        val record = DeliveryRecord(message, captured)
         mainHandler.post {
             if (!running || !settingsRepository.settings.value.bridgeEnabled) return@post
-            val record = DeliveryRecord(message)
             if (waiting.size >= MAX_QUEUE_PER_WATCH) {
                 finish(waiting.values.first(), "대기열 가득 참", allowBackup = false)
             }
@@ -723,32 +854,118 @@ class BridgeManager(
 
     private fun enqueue(record: DeliveryRecord) {
         val message = record.message
-        val targets = links.values.filter { it.authorized && !it.stalled && it.queue.size < MAX_QUEUE_PER_WATCH }
-        if (targets.isEmpty()) {
-            finish(record, "워치 연결 대기 중")
+        val policy = record.policy
+        val now = SystemClock.elapsedRealtime()
+        val settings = settingsRepository.settings.value
+        if (!policy.allowed(settings, now)) {
+            finish(record, "전송 기한 만료 또는 설정 변경", allowBackup = false)
             return
         }
-        val key = keyFor(settingsRepository.settings.value)
+        val targets = links.values.filter {
+            it.authorized && !it.stalled && it.problem != LinkIssue.SILENT && it.queue.size < MAX_QUEUE_PER_WATCH
+        }
+        if (targets.isEmpty()) {
+            if (stateRepository.state.value.bluetoothEnabled && policy.hold(settings, now)) {
+                scheduleCheck(record, policy.expires)
+                updateConnectionState()
+            } else {
+                finish(record, if (links.values.any { it.authorized }) "워치 전송 불가" else "워치 미연결")
+            }
+            return
+        }
+        val key = keyFor(settings)
         if (key == null) {
             finish(record, "연결 코드 확인", allowBackup = false)
             return
         }
-        for (link in targets) {
-            val session = link.session ?: continue
-            val sealed = Crypto.seal(Wire.encodeMessage(message, session.challenge), key)
-            val prefix = if (link.partialOnWatch) listOf(Wire.flushFrame()) else emptyList()
-            link.partialOnWatch = false
-            link.queue.addLast(QueuedMessage(record, prefix + Wire.frame(sealed, link.maxChunkSize)))
-        }
+        policy.queued()
+        scheduleCheck(record, policy.expires)
+        for (link in targets) queueOnLink(record, link, key)
         targets.forEach { pump(it) }
-        // GATT confirmation alone doesn't prove the watch app ran or decrypted anything.
-        mainHandler.postDelayed({ finish(record, "워치 수신 확인 없음") },
-            if (message.kind == "ring") 2600L else 5500L)
+        if (policy.resumed) updateConnectionState()
+    }
+
+    private fun queueOnLink(record: DeliveryRecord, link: DeviceLink, key: ByteArray) {
+        val session = link.session ?: return
+        val sealed = Crypto.seal(Wire.encodeMessage(record.message, session.challenge), key)
+        // A lost final fragment could leave ciphertext buffered on the watch. End it first.
+        val prefix = if (record.policy.retried) listOf(Wire.flushFrame()) else emptyList()
+        link.queue.addLast(QueuedMessage(record, prefix + Wire.frame(sealed, link.maxChunkSize)))
+    }
+
+    private fun resumeHeld() {
+        waiting.values.filter { it.policy.held }.forEach { record ->
+            if (waiting[record.message.id] === record) enqueue(record)
+        }
+    }
+
+    private fun scheduleCheck(record: DeliveryRecord, at: Long) {
+        record.timer?.let { mainHandler.removeCallbacks(it) }
+        val whenDue = minOf(at, record.policy.expires)
+        val task = Runnable {
+            if (waiting[record.message.id] === record) onReceiptDeadline(record)
+        }
+        record.timer = task
+        mainHandler.postDelayed(task, (whenDue - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+    }
+
+    // Start the app-response timer AFTER the last GATT indication, not while another
+    // notification's fragments are in front of this one. The absolute bound stays in force.
+    private fun sentToBluetooth(record: DeliveryRecord) {
+        if (waiting[record.message.id] !== record || record.sentCompletely) return
+        record.sentCompletely = true
+        val delay = record.policy.firstCheck
+        if (delay != Long.MAX_VALUE) scheduleCheck(record, SystemClock.elapsedRealtime() + delay)
+    }
+
+    private fun onReceiptDeadline(record: DeliveryRecord) {
+        val policy = record.policy
+        val silent = links.values.firstOrNull { it.authorized && policy.unanswered(it.session, it.proof) }
+        val now = SystemClock.elapsedRealtime()
+        val settings = settingsRepository.settings.value
+        if (silent != null && record.sentCompletely && !silent.stalled && silent.problem == null &&
+            silent.queue.isEmpty() && policy.retry(silent.session, silent.proof, settings, now)) {
+            // Same ID and same authenticated session only. The existing Watch app acknowledges
+            // duplicates without displaying them again. Never replay after a disconnect.
+            val key = keyFor(settings)
+            if (key != null) {
+                silent.problem = LinkIssue.RETRYING
+                updateConnectionState()
+                queueOnLink(record, silent, key)
+                scheduleCheck(record, now + 5_500L)
+                pump(silent)
+                return
+            }
+        }
+        // A busy queue, another receipt or music traffic can make an early retry inappropriate.
+        // Still give the original response the normal 5.5 s window before reporting a failure.
+        if (!record.graceGiven && record.sentCompletely && !policy.retried &&
+            policy.firstCheck != Long.MAX_VALUE && now < policy.expires) {
+            record.graceGiven = true
+            scheduleCheck(record, now + 2_500L)
+            return
+        }
+        val reason = when {
+            policy.held -> "워치 미연결 · 15초 대기 만료"
+            !policy.started -> "블루투스 전송 대기 시간 초과"
+            !record.sentCompletely -> "블루투스 전송 미완료"
+            policy.retried -> "재시도 후 워치 앱 응답 없음"
+            else -> "워치 앱 수신 확인 없음"
+        }
+        finish(record, reason)
+        if (silent != null && record.sentCompletely && silent.problem == null) markSilent(silent)
     }
 
     private fun finish(record: DeliveryRecord, reason: String, allowBackup: Boolean = true) {
         val message = record.message
-        if (waiting.remove(message.id) !== record) return
+        if (waiting[message.id] !== record) return
+        waiting.remove(message.id)
+        record.timer?.let { mainHandler.removeCallbacks(it) }
+        if (record.policy.held) updateConnectionState()
+        if (record.policy.retried) {
+            links.values.filter { it.problem == LinkIssue.RETRYING && record.policy.unanswered(it.session, it.proof) }
+                .forEach { markSilent(it) }
+        }
         val current = settingsRepository.settings.value
         if (!allowBackup || !current.relayEnabled || !current.bridgeEnabled || !running) {
             log(message, false, reason)
@@ -819,8 +1036,6 @@ class BridgeManager(
         const val MAX_QUEUE_PER_WATCH = 24
         const val INDICATION_TIMEOUT_MS = 4000L
 
-        /** Just over the 30 s ATT transaction timeout, after which the stack drops a silent peer. */
-        const val STALL_MS = 35_000L
 
         fun requiredRuntimePermissions(): Array<String> =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

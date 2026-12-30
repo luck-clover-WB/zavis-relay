@@ -10,7 +10,7 @@ plugins {
 // tools/package_release.py reads these components. Keep minor and patch below 100.
 val appVersionMajor = 1
 val appVersionMinor = 2
-val appVersionPatch = 0
+val appVersionPatch = 1
 
 android {
     namespace = "com.mcnaveen.watchrelay"

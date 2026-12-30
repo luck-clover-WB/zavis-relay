@@ -26,6 +26,7 @@ fun widgetStatus(enabled: Boolean, hasPermission: Boolean, bridge: BridgeState):
     !enabled -> WidgetStatus("연결 꺼짐", null, on = false)
     !hasPermission -> WidgetStatus("권한 필요", "눌러서 열기", on = false)
     bridge.running && !bridge.bluetoothEnabled -> WidgetStatus("블루투스 꺼짐", null, on = true)
+    bridge.issue != null -> WidgetStatus(bridge.issue.title, "눌러서 열기", on = true)
     bridge.watchConnected -> WidgetStatus("워치 연결됨", bridge.watchName ?: "Apple Watch", on = true, connected = true)
     bridge.error != null -> WidgetStatus("연결 확인 필요", "눌러서 열기", on = true)
     else -> WidgetStatus("워치 찾는 중", null, on = true)

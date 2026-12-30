@@ -99,7 +99,7 @@ def package():
     tmp = filename.with_suffix('.zip.tmp')
     with ZipFile(tmp, 'w') as z:
         for name,blob in files.items():
-            info=ZipInfo(NAME+'/'+name, (2026,12,29,0,0,0))
+            info=ZipInfo(NAME+'/'+name, (2026,12,30,0,0,0))
             info.create_system=3
             mode = 0o755 if name in EXECUTABLE else 0o644
             info.external_attr = (stat.S_IFREG|mode)<<16

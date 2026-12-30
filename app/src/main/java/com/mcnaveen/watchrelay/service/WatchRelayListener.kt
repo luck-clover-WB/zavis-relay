@@ -106,6 +106,7 @@ class WatchRelayListener : NotificationListenerService() {
                 source = pkg,
             ),
             logFailureOnNoWatch = false,
+            captured = settings,
         )
     }
 

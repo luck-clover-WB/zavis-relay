@@ -48,7 +48,6 @@ class BleBridgeService : Service() {
                 0
             },
         )
-        container.bridgeManager.start()
         val phone = com.mcnaveen.watchrelay.service.RingMonitor(this, container)
         scope.launch {
             try {
@@ -67,6 +66,7 @@ class BleBridgeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        container.bridgeManager.start()
         return START_STICKY
     }
 
@@ -93,11 +93,13 @@ class BleBridgeService : Service() {
 
     private fun buildNotification(state: BridgeState): Notification {
         val title = when {
+            state.issue != null -> state.issue.title
             state.watchConnected -> "워치 연결됨"
             state.error != null -> "연결을 확인하세요"
             else -> "Apple Watch 대기 중"
         }
         val text = when {
+            state.issue != null -> state.issue.detail
             state.watchConnected -> "${state.watchName ?: "Apple Watch"}에 블루투스로 전달합니다."
             state.error != null -> state.error ?: ""
             else -> "워치에서 ZAVIS Relay를 열어 주세요."
